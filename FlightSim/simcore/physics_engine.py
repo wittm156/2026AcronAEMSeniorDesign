@@ -1,5 +1,6 @@
 import jsbsim as jsb
 from .state_json import state_json
+from .autopilot import Autopilot, FPS_TO_KT
 from simcore.shared_state import controls, controls_lock
 
 JSBSIM_AIRCRAFT = "AAM_Vehicle"
@@ -10,19 +11,40 @@ class PhysicsEngine:
         self.fdm.load_model(JSBSIM_AIRCRAFT)
         self.fdm.set_dt(1/120)
         self.dt = 1/120
+        self.autopilot = Autopilot(self.dt)     # flies the axes that have a bug set
 
         self.set_initial_conditions()
         initialized = self.fdm.run_ic()
 
         if not initialized:
             raise RuntimeError("JSBSim failed to initialize initial conditions")
-    
+
     def apply_controls(self):
+        # Craft's current state, used by the autopilot
+        meas = {
+            "fwd_kt": self.fdm['velocities/u-fps'] * FPS_TO_KT,    # signed forward speed (kt)
+            "side_kt": self.fdm['velocities/v-fps'] * FPS_TO_KT,   # sideways drift, right = positive (kt)
+            "alt_ft": self.fdm['position/h-agl-ft'],                # same altitude the ALT tape shows
+            "vz_fps": -self.fdm['velocities/v-down-fps'],           # climb rate, up = positive
+            "hdg_deg": self.fdm['attitude/psi-deg'],
+            "theta_rad": self.fdm['attitude/theta-rad'],
+            "phi_rad": self.fdm['attitude/phi-rad'],
+        }
+
         with controls_lock:
-            roll_cmd = controls["roll_cmd"]
-            pitch_cmd = controls["pitch_cmd"]
-            yaw_cmd = controls["yaw_rate_cmd"]
-            heave_cmd = controls["heave_cmd"]
+            cmds = {k: controls[k] for k in ("roll_cmd", "pitch_cmd", "yaw_rate_cmd", "heave_cmd")}
+            bugs = {k: controls.get(k) for k in ("airspeed_bug", "altitude_bug", "heading_bug")}
+
+            # Axes with a bug set are flown by the autopilot, the rest stay on the keyboard.
+            # Writing the result back into controls means the keys pick up from where the
+            # autopilot left off when a bug is turned off (no jump).
+            cmds.update(self.autopilot.update(cmds, bugs, meas))
+            controls.update(cmds)
+
+        roll_cmd = cmds["roll_cmd"]
+        pitch_cmd = cmds["pitch_cmd"]
+        yaw_cmd = cmds["yaw_rate_cmd"]
+        heave_cmd = cmds["heave_cmd"]
 
         self.fdm['fcs/refPhi_rad'] = roll_cmd
         self.fdm['fcs/refTheta_rad'] = pitch_cmd
@@ -43,7 +65,7 @@ class PhysicsEngine:
 
         self.fdm['ic/u-fps'] = 0.0            #Forward velocity (body frame) (ft/s)
         self.fdm['ic/v-fps'] = 0.0            #Horizontal velocty (body frame) (ft/s)
-        self.fdm['ic/w-fps'] = 0.0            #Vertical velocity (body frame) (ft/s)         
+        self.fdm['ic/w-fps'] = 0.0            #Vertical velocity (body frame) (ft/s)
         self.fdm['ic/p-rad_sec'] = 0.0        #Roll rate (rad/s)
         self.fdm['ic/q-rad_sec'] = 0.0        #Pitch rate (rad/s)
         self.fdm['ic/r-rad_sec'] = 0.0        #Yaw rate (rad/s)
@@ -64,4 +86,3 @@ class PhysicsEngine:
         """
         # Create a state_json object and immediately convert to dict
         return state_json(self.fdm).to_dict()
-        

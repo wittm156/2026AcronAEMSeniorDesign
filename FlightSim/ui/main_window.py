@@ -13,8 +13,54 @@ from .ui_update_loop import UIUpdateLoop
 from .SyntheticVision.terrainbuild import Navigator
 from .route_panel import RoutePanel
 
+from simcore.shared_state import controls, controls_lock
+
 import threading
 import socketserver
+import math
+
+# ==================== Flight director guidance ====================
+# The F/D cue sits on the FPV when the craft is doing what the bugs ask, and is pushed the way
+# to fly when it isn't. Same idea as the autopilot: it asks for a climb rate toward the
+# altitude bug and a turn rate toward the heading bug, and shows the difference from what the
+# craft is actually doing. So it centres at the selected altitude/heading, and also once you
+# are climbing or turning toward them at the right rate (it eases off as you get close).
+FD_ALT_GAIN = 0.5       # ft/s of climb asked for per ft of altitude error
+FD_CLIMB_MAX = 8.0      # ft/s up   (same limits as the autopilot)
+FD_DESCENT_MAX = 5.0    # ft/s down
+FD_VS_TO_DEG = 1.0      # cue moves 1 deg up/down per ft/s of climb-rate error
+FD_TURN_GAIN = 1.0      # deg/s of turn asked for per deg of heading error
+FD_TURN_MAX = 10.0      # deg/s (same as the J/L key limit)
+FD_RATE_TO_DEG = 1.0    # cue moves 1 deg left/right per deg/s of turn-rate error
+FD_MAX_DEG = 10.0       # furthest the cue sits from the FPV (deg)
+
+def _finite(x):
+    try:
+        x = float(x)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) else None
+
+def _clip(x, lo, hi):
+    return max(lo, min(hi, x))
+
+def flight_director(d, alt_bug, hdg_bug):
+    """Returns (visible, dx_deg, dy_deg): where the F/D cue sits relative to the FPV.
+    dy > 0 = fly up (below the altitude bug), dx > 0 = fly right (left of the heading bug)."""
+    alt_bug, hdg_bug = _finite(alt_bug), _finite(hdg_bug)
+    dx = dy = 0.0
+    alt, climb = _finite(d.get("alt_ft")), _finite(d.get("vrate_fps"))
+    if alt_bug is not None and alt is not None and climb is not None:
+        climb_cmd = _clip(FD_ALT_GAIN * (alt_bug - alt), -FD_DESCENT_MAX, FD_CLIMB_MAX)
+        dy = _clip(FD_VS_TO_DEG * (climb_cmd - climb), -FD_MAX_DEG, FD_MAX_DEG)
+    hdg, rate = _finite(d.get("hdg_deg")), _finite(d.get("yaw_rate_dps"))
+    if hdg_bug is not None and hdg is not None and rate is not None:
+        err = (hdg_bug - hdg + 540.0) % 360.0 - 180.0       # short way round, + = bug is to the right
+        rate_cmd = _clip(FD_TURN_GAIN * err, -FD_TURN_MAX, FD_TURN_MAX)
+        dx = _clip(FD_RATE_TO_DEG * (rate_cmd - rate), -FD_MAX_DEG, FD_MAX_DEG)
+    # Nothing to guide to without a bug: hide the cue rather than show a meaningless one.
+    visible = alt_bug is not None or hdg_bug is not None
+    return visible, dx, dy
 
 if not QApplication.instance():
     app = QApplication(sys.argv if sys.argv else ["python"])
@@ -157,7 +203,6 @@ class CockpitWindow(QMainWindow):
             self.route.setGeometry(int(W*6.5/10), int(H*12/16), W-int(W*6.5/10),H-int(H*12/16))
             self.checklist.setGeometry(int(W*6.5/10), int(H*12/16), W-int(W*6.5/10),H-int(H*12/16))
 
-
         right.resizeEvent = lambda e: resize_right_layers()
 
         # Put left panel on left and right panel on right
@@ -184,10 +229,28 @@ class CockpitWindow(QMainWindow):
     # Get state from JSBsim and set value of widget variables
     def handleUpdate(self, d: dict):
         self.ai.set_state(d["roll_deg"], d["pitch_deg"])
+        self.ai.set_fpv(d.get("fpa_deg", 0.0), d.get("sideslip_deg", 0.0))
         self.tas.set_value(d["tas_kt"])
         self.alt.set_value(d["alt_ft"])
         self.compass.set_heading(d["hdg_deg"])
         self.vrate.set_value(d["vrate_fps"])
+
+        # Bugs come from the Arduino panel (kt / ft, same units as the tapes).
+        # Also publish the craft's actual values for the encoder sync buttons.
+        with controls_lock:
+            self.tas.set_bug(controls.get("airspeed_bug", float("nan")))
+            self.alt.set_bug(controls.get("altitude_bug", float("nan")))
+            self.compass.set_bug(controls.get("heading_bug", float("nan")))
+            controls["actual_airspeed_kt"] = d["tas_kt"]
+            controls["actual_altitude_ft"] = d["alt_ft"]
+            controls["actual_heading_deg"] = d["hdg_deg"]
+            fd_on = controls.get("fd_on", False)
+            alt_bug = controls.get("altitude_bug")
+            hdg_bug = controls.get("heading_bug")
+
+        # Flight director cue (Y key toggles it)
+        fd_visible, fd_dx, fd_dy = flight_director(d, alt_bug, hdg_bug)
+        self.ai.set_fd(fd_on and fd_visible, fd_dx, fd_dy)
 
         # Update 3D Bridge
         self.nav_bridge.update_state(d["latitude_deg"], d["longitude_deg"], d["alt_ft"], d["pitch_deg"], d["hdg_deg"], d["roll_deg"])
@@ -199,7 +262,7 @@ class CockpitWindow(QMainWindow):
         self.RPM3.set_value(d["rotor_rpm"][3])
         self.RPM4.set_value(d["rotor_rpm"][1])
         self.POWER.set_value(sum(d["rotor_powers_kw"][0:4]))
-        self.battery.set_value(d["hdg_deg"] / 3.6)
+        self.battery.set_value(100)   # TEMPORARY: fixed at 100% until the sim publishes a real battery value
         self.range.set_value(d["range_nm"])
         self.endurance.set_value(d["endurance_min"])
 

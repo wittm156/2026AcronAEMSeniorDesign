@@ -1,3 +1,4 @@
+import math
 class state_json:
     """
     Snapshot of all UI-relevant simulation state at a single timestep.
@@ -40,7 +41,7 @@ class state_json:
 
         # --- Propulsion ---
                 # --- Rotor RPMs ---
-        self.rotor_rpm = [      #Individual rotor rpms 
+        self.rotor_rpm = [      #Individual rotor rpms
             self.fdm[f'propulsion/engine[{i}]/propeller-rpm']
             for i in range(4)
         ]
@@ -109,7 +110,7 @@ class state_json:
             "controls": {
                 "roll_cmd": self.roll_cmd,
                 "pitch_cmd": self.pitch_cmd,
-                "yaw_rate_cmd": self.roll_cmd,
+                "yaw_rate_cmd": self.yaw_rate_cmd,
                 "heave_cmd": self.heave_cmd
             },
 
@@ -119,7 +120,7 @@ class state_json:
                 "range_nm": self.range_nm,
             },
         }
-    
+
     def to_ui_dict(self):
         return {
             # Attitude
@@ -128,7 +129,7 @@ class state_json:
             "hdg_deg": self.yaw_deg,
 
             # Position / motion
-            "latitude_deg": self.lat_deg,      
+            "latitude_deg": self.lat_deg,
             "longitude_deg": self.lon_deg,
 
             "alt_ft": self.alt_ft,
